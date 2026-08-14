@@ -128,7 +128,7 @@ export function loadProjectContextFiles(options: {
 	const globalContext = loadContextFileFromDir(resolvedAgentDir);
 	if (globalContext) {
 		contextFiles.push(globalContext);
-		seenPaths.add(globalContext.path);
+		seenPaths.add(canonicalizePath(globalContext.path));
 	}
 
 	const ancestorContextFiles: Array<{ path: string; content: string }> = [];
@@ -138,11 +138,11 @@ export function loadProjectContextFiles(options: {
 
 	while (true) {
 		const contextFile = loadContextFileFromDir(currentDir);
-		const isShadowed =
-			shadowedContextFile !== undefined && canonicalizePath(contextFile?.path ?? "") === shadowedContextFile;
-		if (contextFile && !isShadowed && !seenPaths.has(contextFile.path)) {
+		const contextPath = contextFile ? canonicalizePath(contextFile.path) : undefined;
+		const isShadowed = shadowedContextFile !== undefined && contextPath === shadowedContextFile;
+		if (contextFile && contextPath && !isShadowed && !seenPaths.has(contextPath)) {
 			ancestorContextFiles.unshift(contextFile);
-			seenPaths.add(contextFile.path);
+			seenPaths.add(contextPath);
 		}
 
 		const parentDir = dirname(currentDir);
