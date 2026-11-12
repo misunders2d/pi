@@ -31,7 +31,7 @@ export interface McpSignInOptions extends McpOAuthClientOptions {
 	/** The server's challenge that asked for the sign-in; its resource metadata URL and scope apply. */
 	challenge?: OAuthChallenge;
 	/**
-	 * Aborting stops the sign-in at once with `McpSignInCancelledError`, also while `startMcpSignIn` waits
+	 * Aborting stops the sign-in at once with `McpSignInCancelledError`, also while either half waits
 	 * for the store's refresh lock. A refresh already sent still completes and saves its tokens.
 	 */
 	signal?: AbortSignal;
@@ -68,8 +68,9 @@ export class McpSignInCancelledError extends Error {
  * First half of a sign-in. Without a step-up (`insufficient_scope`), it first tries to refresh the stored
  * tokens with the stored client, whatever `redirectUrl` is (`authorized`). The refresh takes the store's
  * refresh lock, so never call this while holding it; when another process holds the lock for the whole
- * wait (`McpRefreshLockBusyError`), the refresh is skipped, and any other failure of the lock fails the
- * sign-in. Otherwise it prepares the browser step (`redirect`): a fresh `state`, and a stored client that
+ * wait (`McpRefreshLockBusyError`), the refresh is skipped. Preparing the browser step also takes that
+ * lock: if it remains busy, or fails for another reason, the sign-in fails without changing state.
+ * Otherwise it prepares the browser step (`redirect`): a fresh `state`, and a stored client that
  * cannot use `redirectUrl` is dropped with its tokens. Requests to the authorization server are
  * time-limited.
  */
@@ -78,7 +79,7 @@ export async function startMcpSignIn(options: McpSignInOptions): Promise<McpSign
 	// A refresh keeps the granted scope; a server asking for more needs the browser step.
 	const stepUp = options.challenge?.error === "insufficient_scope";
 	if (!stepUp && (await refreshBeforeSignIn(options)) === "AUTHORIZED") return { kind: "authorized" };
-	return cancellable(options.signal, () => startBrowserStep(options, stepUp));
+	return withSignInLock(options, () => startBrowserStep(options, stepUp));
 }
 
 /**
@@ -115,6 +116,16 @@ function untilAborted<T>(signal: AbortSignal | undefined, promise: Promise<T>): 
 		signal.addEventListener("abort", abort, { once: true });
 		promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
 	});
+}
+
+/** Serialize sign-in state changes with refreshes, but never hold the lock while waiting for the browser. */
+function withSignInLock<T>(options: McpSignInOptions, fn: () => Promise<T>): Promise<T> {
+	return cancellable(options.signal, () =>
+		untilAborted(
+			options.signal,
+			options.store.withRefreshLock(() => cancellable(options.signal, fn)),
+		),
+	);
 }
 
 async function startBrowserStep(options: McpSignInOptions, stepUp: boolean): Promise<McpSignInRedirect> {
@@ -180,6 +191,8 @@ function mergeScopes(...scopes: (string | undefined)[]): string | undefined {
  * the options given to `startMcpSignIn`, including its `redirectUrl` (not `authorization.redirectUrl`).
  * Fails when the response carries another `state`, when another sign-in started with the store since, or
  * when the exchange would use another redirect URI than the authorization request (the options changed).
+ * The state check, code exchange and token save share the store's refresh lock, so a failed older
+ * refresh cannot discard this sign-in's tokens. The browser wait happens before taking the lock.
  * A redirect URL the user pasted goes through `responseFromRedirectUrl` first, which checks its path.
  */
 export async function completeMcpSignIn(
@@ -189,7 +202,7 @@ export async function completeMcpSignIn(
 		response: McpAuthorizationResponse;
 	},
 ): Promise<void> {
-	await cancellable(options.signal, async () => {
+	await withSignInLock(options, async () => {
 		const { authorization, response } = options;
 		if (response.state !== authorization.state) {
 			throw new Error("The authorization response belongs to a different sign-in");

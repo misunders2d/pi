@@ -119,14 +119,17 @@ describe("start and complete", () => {
 		]);
 	});
 
-	it("goes to the browser step when another process holds the refresh lock for too long", async () => {
+	it("fails closed when the refresh lock stays busy for browser preparation", async () => {
 		const server = await startAuthorizationServer();
-		const options = signInOptions(server, {
-			store: recordingStore({ lockError: new McpRefreshLockBusyError() }).store,
-		});
+		const lockState: { lockError?: Error } = {};
+		const recording = recordingStore(lockState);
+		const options = signInOptions(server, { store: recording.store });
 		await signIn(options);
+		const saves = recording.saves.length;
+		lockState.lockError = new McpRefreshLockBusyError();
 
-		expect((await startMcpSignIn(options)).kind).toBe("redirect");
+		await expect(startMcpSignIn(options)).rejects.toBe(lockState.lockError);
+		expect(recording.saves).toHaveLength(saves);
 		expect(server.tokenRequests.map((request) => request.get("grant_type"))).toEqual(["authorization_code"]);
 	});
 
@@ -353,6 +356,39 @@ describe("client metadata documents", () => {
 });
 
 describe("cancellation", () => {
+	// MEL-783: cancelled lock waiters must never mutate a later sign-in when the lock becomes free.
+	it.each(["browser preparation", "code exchange"] as const)(
+		"cancels queued %s without later state changes",
+		async (phase) => {
+			const server = await startAuthorizationServer();
+			const recording = recordingStore();
+			const options = signInOptions(server, { store: recording.store });
+			const authorization = phase === "code exchange" ? await startRedirect(options) : undefined;
+			const response = authorization
+				? routeResponse(await authorizeInBrowser(authorization.authorizationUrl))
+				: undefined;
+			const saves = recording.saves.length;
+			const release = recording.hold();
+			const controller = new AbortController();
+			const cancelled =
+				authorization && response
+					? completeMcpSignIn({ ...options, authorization, response, signal: controller.signal })
+					: startMcpSignIn({
+							...options,
+							challenge: { error: "insufficient_scope" },
+							signal: controller.signal,
+						});
+			const rejected = expect(cancelled).rejects.toBeInstanceOf(McpSignInCancelledError);
+			controller.abort();
+			await rejected;
+			release();
+			await Promise.all(recording.lockRuns);
+			expect(recording.saves).toHaveLength(saves);
+			expect(recording.isLocked()).toBe(false);
+			expect(server.tokenRequests).toEqual([]);
+		},
+	);
+
 	it("cancels a start whose request does not answer", async () => {
 		const server = await startAuthorizationServer();
 		server.stall.add("/register");
